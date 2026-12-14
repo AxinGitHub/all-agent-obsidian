@@ -1,0 +1,58 @@
+{
+  "vault": "~/Documents/Obsidian",
+  "out_dir": "01_AI会话",
+  "lookback_days": 30,
+  "max_chars_per_message": 0,
+  "max_messages_per_session": 0,
+  "fold_thinking": true,
+  "fold_tools": true,
+  "max_thinking_chars": 8000,
+  "generate_canvas": true,
+  "canvas_recent_per_agent": 5,
+  "skip_workbuddy_automations": true,
+  "agents": {
+    "antigravity": [
+      "~/.gemini/antigravity/brain"
+    ],
+    "dsh": [
+      "~/.dsh/sessions"
+    ],
+    "workbuddy": [
+      "~/.workbuddy/projects"
+    ],
+    "claude": [
+      "~/.claude/projects"
+    ],
+    "codex": [
+      "~/.codex/sessions",
+      "~/.codex/archived_sessions"
+    ],
+    "cline": [
+      "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
+      "~/AppData/Roaming/Code/User/globalStorage/saoudrizwan.claude-dev/tasks"
+    ],
+    "roo": [
+      "~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+      "~/AppData/Roaming/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks"
+    ],
+    "continue": [
+      "~/.continue/sessions"
+    ],
+    "qoder": [
+      "~/.qoder/projects"
+    ],
+    "gemini": [
+      "~/.gemini/logs"
+    ]
+  },
+  "custom_agents": [
+    {
+      "name": "my-custom-agent",
+      "display_name": "My Custom Agent",
+      "format": "generic_jsonl",
+      "paths": [
+        "~/.my-agent/sessions"
+      ]
+    }
+  ]
+}
