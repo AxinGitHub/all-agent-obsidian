@@ -16,8 +16,9 @@
    - Obsidian Bases 数据库视图（`Agent会话库.base`）
    - Obsidian JSON Canvas 可视化地图（`AI会话地图.canvas`，按 Agent 颜色分组自动布局）
 4. **跨平台（macOS + Windows）与真增量同步**
-   - 纯 Python 3.9+ 标准库实现，按确定性哈希跳过未变更会话
-   - 一键安装/修改定时同步频率（macOS 自动配置 `LaunchAgent`，Windows 自动配置任务计划程序 `schtasks`）
+   - 纯 Python 3.9+ 标准库实现；`.state.json` 记录每个源文件的 mtime/size 与配置签名，未变化的会话直接跳过解析（`--force` 强制全部重建）
+   - 一键安装/修改定时同步频率（macOS 用 `launchctl bootstrap` 配置 `LaunchAgent`；Windows 用 `pythonw` + 任务计划程序 `schtasks`，后台运行不弹窗）
+   - 后台日志自动轮转（单个 1MB，保留 3 份）：macOS 在 `~/Library/Logs/all-agent-obsidian.log`，Windows 在 `%LOCALAPPDATA%\all-agent-obsidian\`
 
 ## 常用命令
 

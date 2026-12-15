@@ -1,0 +1,77 @@
+# 改动说明
+
+## 2026-12-14
+
+涉及 `all_agent_obsidian.py`、`README.md`、`.gitignore`，分为四部分：数据正确性修复、增量缓存、解析器改进、定时任务改进。
+
+---
+
+## 一、数据正确性与稳健性
+
+- frontmatter 所有字段按 JSON 字符串转义（新增 `yq()`），Windows 路径里的反斜杠、引号和换行不再写坏 YAML。
+- 清理旧笔记前先核对 `session_id` 完全一致（`same_session()` 兼容旧版 Codex 的短 ID），不再按 6 位后缀误删其他会话。
+- 单个源文件解析出错不再中断整轮同步：打印 `✗` 日志后继续，结束时汇总失败数，并以 exit 1 退出。
+- frontmatter 只解析文件开头的 `---` 块，`pinned` / `starred` 只从 `tags` 读取；兼容 CRLF 换行、UTF-8 BOM 和旧格式笔记。
+- 所有写入改为原子写入：先写同目录临时文件（文件名带 PID），再 `os.replace`。索引、Canvas 和 Antigravity 元数据缓存内容没变时不重写。
+- 整轮同步加进程锁（macOS / Linux 用 `fcntl.flock`，Windows 用 `msvcrt.locking`）。手动运行和后台任务重叠时，后启动的一方直接跳过本轮。
+- Claude Code 跳过子代理（`isSidechain`）和元信息（`isMeta`）记录。Claude Code 和 Codex 的会话 ID 优先取文件名中的 UUID，fork 出来的会话不再覆盖原会话的笔记。
+- `.antigravity_meta_cache.json`、`.sync.lock`、`*.tmp` 加入 `.gitignore`。
+
+## 二、增量缓存
+
+- 新增 `.state.json`，每个源文件按 `agent + 路径` 记录 `mtime_ns`、`size`、渲染签名、元数据指纹和生成的笔记路径。几项都没变且笔记仍存在时，直接跳过解析；解析不出消息的文件也会被记住，不再每轮重复读取和解压。
+- 缓存自动失效的情况：
+  - 影响笔记内容的配置项变化，或脚本本身被修改（签名包含脚本文件的哈希）；
+  - Antigravity、WorkBuddy、Codex 的标题等元数据变化；
+  - 笔记在 Obsidian 中被删除。
+- `--dry-run` 不写缓存；`--force` 忽略缓存全部重建；出错的文件不记入缓存，下一轮重试。
+
+## 三、解析器改进
+
+### Codex
+
+- 过滤以用户身份注入的内容：`<environment_context>`、`<turn_aborted>`、`<recommended_plugins>`、`<user_instructions>`、AGENTS.md 指令、历史压缩提示。
+- `# Files mentioned by the user` 格式只保留 `My request for Codex` 之后的真实请求。
+- 标题优先使用 Codex 自己生成的会话名（`~/.codex/session_index.jsonl`）。
+- 修复 `session_meta` 匹配，`cwd` 和项目字段不再为空（`turn_context` 兜底）。
+- 新增解析 `custom_tool_call`（如 `apply_patch`，摘要只列改动文件）、`local_shell_call` 和 `reasoning` 的明文摘要（加密的推理内容无法读取）。
+- 没有任何真实用户输入的会话（自动审批、子任务）不再归档。
+- 续接会话的文件名是 `rollout-<时间>-<原会话UUID>_<新UUID>`，现在取最后一个 UUID 作为会话 ID：每一段续接单独生成一篇笔记，标题沿用原会话的会话名，不再因为共用 ID 互相覆盖。
+
+### Claude Code
+
+- 用户消息去掉 `<system-reminder>`、`<task-notification>`、本地命令输出、`Caveat: ...`、`[Request interrupted by user...]`。
+- 斜杠命令压成一行，例如 `` `/model opus` ``；生成标题时跳过斜杠命令。
+- 标题优先级：自定义标题 → `ai-title` / `summary` → agent 名 → 首条用户消息。`Coding session` 等占位标题会被忽略。
+
+### 通用
+
+- 工具调用摘要统一压成单行，最长 200 字。
+
+## 四、定时任务与日志
+
+- macOS 改用 `launchctl bootstrap` / `bootout`（旧版系统回退到 `load`），用 `plistlib` 生成 plist，以后台低优先级 IO 运行。
+- LaunchAgent label 统一为 `com.all-agent-obsidian.sync`，安装和卸载时自动清理旧的 `com.xx.agentlog-export`。
+- Windows 优先使用 `pythonw.exe`，后台运行不弹窗；任务命令超过 schtasks 261 字符上限时给出提示。
+- 新增 `--log FILE`：日志超过 1MB 自动轮转，保留 3 份。
+  - macOS：`~/Library/Logs/all-agent-obsidian.log`
+  - Windows：`%LOCALAPPDATA%\all-agent-obsidian\all-agent-obsidian.log`
+  - Linux：`~/.local/state/all-agent-obsidian/all-agent-obsidian.log`
+
+---
+
+## 升级提示
+
+- 脚本签名变化后，首次运行会重新解析回溯窗口内的全部文件，之后才走缓存。
+- macOS 访问 `~/Documents` 等目录的权限是按 Python 解释器单独授予的。重装定时任务时，请用原来后台任务使用的那个 Python 执行 `--install-schedule`。
+- 旧日志 `~/Library/Logs/agentlog-export*.log` 不再增长，可以手动删除。
+- 回溯窗口外的旧笔记不会自动重新生成。如需按新规则修正旧笔记，执行一次 `--days 3650`。源文件里没有真实用户输入的旧笔记不会被自动删除，需要手动清理。
+- `Agent会话库.base` 不由脚本生成。
+
+## 尚未完成
+
+- 静默吞掉的异常（`except Exception: pass`）改为可选的详细日志
+- 解析器样例测试
+- 敏感信息脱敏
+- `SKILL.md` 中的占位路径
+- 通用解析器解析不出消息时的兜底笔记；Aider 的扫描目录

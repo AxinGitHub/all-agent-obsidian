@@ -15,3 +15,10 @@ venv/
 # Logs & local state
 *.log
 .state.json
+
+# Antigravity 会话元数据缓存（含会话标题和摘要）
+.antigravity_meta_cache.json
+
+# 同步进程锁与原子写入的临时文件
+.sync.lock
+*.tmp

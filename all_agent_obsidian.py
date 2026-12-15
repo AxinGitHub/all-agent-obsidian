@@ -14,14 +14,17 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
 import platform
+import plistlib
 import re
 import sqlite3
 import subprocess
 import sys
+import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +33,9 @@ from shutil import which
 HERE = Path(__file__).resolve().parent
 CFG_PATH = HERE / "config.json"
 AGY_META_FILE = HERE / ".antigravity_meta_cache.json"
+STATE_PATH = HERE / ".state.json"
+LOCK_PATH = HERE / ".sync.lock"
+STATE_VERSION = 1
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 SYS_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder>", re.S | re.I)
@@ -41,8 +47,11 @@ DSH_NOISE_PREFIXES = (
     "<system-reminder",
 )
 
-LAUNCHD_LABEL = "com.xx.agentlog-export"
+LAUNCHD_LABEL = "com.all-agent-obsidian.sync"
+LEGACY_LAUNCHD_LABELS = ("com.xx.agentlog-export",)  # 旧版本安装的 label，安装/卸载时一并清理
 WIN_TASK_NAME = "AllAgentObsidianSync"
+LOG_MAX_BYTES = 1_000_000
+LOG_KEEP = 3
 
 DISCOVERY_CANDIDATES = {
     "antigravity": ["~/.gemini/antigravity/brain"],
@@ -183,7 +192,9 @@ def fmt_tool_call(name: str, args) -> str:
         try:
             args = json.loads(args)
         except Exception:
-            summary = args.strip()
+            # Codex 的 apply_patch 等自定义工具传的是纯文本补丁：只列出改动的文件
+            files = re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", args, re.M)
+            summary = "files=" + ", ".join(f.strip() for f in files) if files else args
     if isinstance(args, dict):
         parts = []
         for k in ("command", "CommandLine", "path", "Path", "file_path", "query", "url", "description", "toolSummary"):
@@ -201,6 +212,9 @@ def fmt_tool_call(name: str, args) -> str:
                 val = val[:100] + "…"
             parts.append(f"{first_k}={val}")
         summary = ", ".join(parts)
+    summary = re.sub(r"\s+", " ", summary).strip()
+    if len(summary) > 200:
+        summary = summary[:200] + "…"
     return f"`{name}` — {summary}" if summary else f"`{name}`"
 
 
@@ -229,6 +243,79 @@ def derive_project(cwd: str | None) -> str:
 
 def hex_id(seed: str) -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+
+
+def yq(value) -> str:
+    """转成合法的 YAML 双引号标量。JSON 字符串是 YAML 的子集，能正确处理 Windows 反斜杠、引号和换行。"""
+    return json.dumps("" if value is None else str(value), ensure_ascii=False)
+
+
+def atomic_write(path: Path, content: str) -> None:
+    """先写同目录临时文件再 os.replace，避免同步工具读到写了一半的文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # 临时文件名带 PID：两个进程同时写同一个文件时，不会互相截断对方的临时文件
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def write_if_changed(path: Path, content: str) -> bool:
+    """内容没变就不写：保留 mtime，减少多端同步流量和冲突。返回是否实际写入。"""
+    try:
+        if path.exists() and path.read_text(encoding="utf-8", errors="ignore") == content:
+            return False
+    except OSError:
+        pass
+    atomic_write(path, content)
+    return True
+
+
+# ---------------------------------------------------------------- 增量缓存
+def load_state() -> dict:
+    """读取 .state.json：每个源文件上次处理时的 mtime/size/配置签名，以及生成的笔记路径。"""
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("version") == STATE_VERSION and isinstance(data.get("files"), dict):
+            return data["files"]
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_state(files: dict) -> None:
+    atomic_write(STATE_PATH, json.dumps({"version": STATE_VERSION, "files": files}, ensure_ascii=False, indent=1, sort_keys=True))
+
+
+def render_signature(cfg: dict) -> str:
+    """影响笔记内容的配置项 + 脚本自身内容的哈希：改了配置或升级了脚本，缓存自动失效。"""
+    keys = ("out_dir", "max_chars_per_message", "max_messages_per_session", "fold_thinking",
+            "fold_tools", "max_thinking_chars", "skip_workbuddy_automations")
+    h = hashlib.sha256(json.dumps({k: cfg.get(k) for k in keys}, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    try:
+        h.update(Path(__file__).read_bytes())
+    except OSError:
+        pass
+    return h.hexdigest()[:16]
+
+
+def meta_fingerprint(agent: str, path: Path) -> str:
+    """部分 Agent 的标题等元数据不在会话文件里（Antigravity 走 API 缓存，WorkBuddy 存在 SQLite），元数据变了也要重新生成。"""
+    if agent == "antigravity":
+        meta = load_antigravity_meta().get(path.parent.parent.parent.name)
+    elif agent == "workbuddy":
+        meta = load_workbuddy_meta().get(path.stem)
+    elif agent == "codex":
+        meta = codex_title_for(path)
+    else:
+        return ""
+    return hex_id(json.dumps(meta or {}, sort_keys=True, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------- 元数据缓存
@@ -287,9 +374,7 @@ def load_antigravity_meta() -> dict:
                 page_token = data.get("nextPageToken")
                 if not page_token:
                     break
-            AGY_META_FILE.write_text(
-                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            write_if_changed(AGY_META_FILE, json.dumps(meta, ensure_ascii=False, indent=2))
         except Exception:
             pass
     _AGY_META_CACHE = meta
@@ -320,6 +405,110 @@ def load_workbuddy_meta() -> dict:
             pass
     _WB_META_CACHE = meta
     return meta
+
+
+_CODEX_TITLE_CACHE: dict | None = None
+
+
+def load_codex_titles() -> dict:
+    """新版 Codex 会把会话名写进 ~/.codex/session_index.jsonl；不存在时返回空字典。"""
+    global _CODEX_TITLE_CACHE
+    if _CODEX_TITLE_CACHE is None:
+        titles: dict = {}
+        idx = Path.home() / ".codex/session_index.jsonl"
+        try:
+            for r in iter_json_lines(idx.read_text(encoding="utf-8", errors="ignore")):
+                name = r.get("thread_name") or r.get("title")
+                if r.get("id") and isinstance(name, str) and name.strip():
+                    titles[r["id"]] = name.strip()
+        except OSError:
+            pass
+        _CODEX_TITLE_CACHE = titles
+    return _CODEX_TITLE_CACHE
+
+
+# ---------------------------------------------------------------- 噪音清洗
+UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+CODEX_UUID_RE = re.compile(f"({UUID_RE})")
+
+
+def codex_file_ids(path: Path) -> list:
+    """Codex 续接会话的文件名是 rollout-<时间>-<原会话UUID>_<新UUID>：最后一个是本段自己的 ID，前面的是原会话。"""
+    return CODEX_UUID_RE.findall(path.name)
+
+
+def codex_title_for(path: Path, sid: str | None = None) -> str | None:
+    """优先用本段自己的会话名，没有就沿用原会话的会话名。"""
+    titles = load_codex_titles()
+    for i in [*reversed(codex_file_ids(path)), sid]:
+        if i and titles.get(i):
+            return titles[i]
+    return None
+
+CLAUDE_CMD_RE = re.compile(r"<command-name>\s*(.*?)\s*</command-name>", re.S)
+CLAUDE_CMD_ARGS_RE = re.compile(r"<command-args>\s*(.*?)\s*</command-args>", re.S)
+CLAUDE_NOISE_PREFIXES = (
+    "<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>",
+    "<task-notification>", "<bash-stdout>", "<bash-stderr>",
+    "Caveat: The messages below were generated by the user while running local commands",
+    "[Request interrupted by user",
+)
+
+# Codex 以 user 身份注入的 <snake_case> 块：environment_context / turn_aborted / recommended_plugins / user_instructions ...
+CODEX_TAG_BLOCK_RE = re.compile(r"\A\s*<([a-z]+(?:_[a-z]+)+)\b[^>]*>.*?</\1>\s*", re.S)
+CODEX_NOISE_PREFIXES = (
+    "<environment_context>", "<turn_aborted>", "<user_instructions>", "<recommended_plugins>",
+    "# AGENTS.md instructions", "The following is the Codex agent history",
+)
+
+
+def same_session(a: str, b: str) -> bool:
+    """判断两个 session_id 是否是同一会话。兼容旧版 Codex 笔记只存了 UUID 最后一段的情况。"""
+    a, b = (a or "").strip(), (b or "").strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = sorted((a, b), key=len)
+    return len(short) >= 12 and long_.endswith("-" + short)
+
+
+GENERIC_TITLES = {"coding session", "new session", "new chat", "untitled", "session", "chat"}
+
+
+def is_generic_title(t) -> bool:
+    """Claude Code 有时只生成 'Coding session' 这类占位标题，信息量不如首条用户消息。"""
+    return not t or str(t).strip().lower() in GENERIC_TITLES
+
+
+def clean_claude_user_text(text: str) -> str:
+    """去掉 Claude Code 注入的系统提醒、本地命令输出、中断提示；斜杠命令压成一行 `/cmd args`。"""
+    text = SYS_REMINDER_RE.sub("", text or "").strip()
+    if not text or text.startswith(CLAUDE_NOISE_PREFIXES):
+        return ""
+    m = CLAUDE_CMD_RE.search(text)
+    if m:
+        a = CLAUDE_CMD_ARGS_RE.search(text)
+        cmd = " ".join(x for x in (m.group(1), a.group(1) if a else "") if x).strip()
+        return f"`{cmd}`" if cmd else ""
+    return text
+
+
+def clean_codex_user_text(text: str) -> str:
+    """去掉 Codex 注入的环境信息、AGENTS.md 指令、中断提示等，只留下真正的用户输入。"""
+    text = (text or "").strip()
+    while True:
+        m = CODEX_TAG_BLOCK_RE.match(text)
+        if not m:
+            break
+        text = text[m.end():].strip()
+    if not text or text.startswith(CODEX_NOISE_PREFIXES):
+        return ""
+    if text.startswith("# Files mentioned by the user"):
+        m = re.search(r"^#+ My request for Codex:?[ \t]*\n?(.*)\Z", text, re.S | re.M)
+        if m and m.group(1).strip():
+            text = m.group(1).strip()
+    return text
 
 
 # ---------------------------------------------------------------- 内置解析器
@@ -547,13 +736,21 @@ def parse_workbuddy(path: Path, cfg: dict) -> dict | None:
 
 def parse_claude(path: Path, cfg: dict, agent_name: str = "Claude Code", agent_key: str = "claude") -> dict | None:
     msgs = []
-    title = cwd = sid = None
+    cwd = sid = None
+    custom_title = ai_title = agent_title = None
     for rec in iter_json_lines(read_text(path)):
+        # 子代理（sidechain）和元信息记录不属于主对话：跳过，避免和父会话共用 session_id 导致笔记互相覆盖
+        if rec.get("isSidechain") or rec.get("isMeta"):
+            continue
         t = rec.get("type")
         if t == "custom-title":
-            title = rec.get("customTitle") or title
-        elif t == "agent-name" and not title:
-            title = rec.get("agentName")
+            custom_title = rec.get("customTitle") or custom_title
+        elif t == "ai-title":
+            ai_title = rec.get("aiTitle") or rec.get("title") or ai_title
+        elif t == "summary" and rec.get("summary"):
+            ai_title = ai_title or rec.get("summary")
+        elif t == "agent-name":
+            agent_title = rec.get("agentName") or agent_title
         sid = sid or rec.get("sessionId")
         cwd = cwd or rec.get("cwd")
         if t in ("user", "assistant"):
@@ -578,6 +775,8 @@ def parse_claude(path: Path, cfg: dict, agent_name: str = "Claude Code", agent_k
                     elif ct == "tool_use":
                         tools.append(fmt_tool_call(c.get("name") or "tool", c.get("input")))
             text = "\n".join(p.strip() for p in text_parts if p.strip())
+            if role == "user":
+                text = clean_claude_user_text(text)
             thinking = "\n".join(p.strip() for p in thinking_parts if p.strip())
             if text or tools or thinking:
                 msgs.append({
@@ -587,13 +786,17 @@ def parse_claude(path: Path, cfg: dict, agent_name: str = "Claude Code", agent_k
                     "thinking": clip(thinking, cfg["max_thinking_chars"]) if thinking else "",
                     "tools": tools,
                 })
+    # 主转录的文件名就是会话 UUID。fork/续接出来的会话开头会带原会话的 sessionId，
+    # 如果取第一条记录的值，就会和原会话撞 ID、互相覆盖，所以优先用文件名
+    if re.fullmatch(UUID_RE, path.stem):
+        sid = path.stem
     if not msgs:
         return None
     return {
         "agent": agent_name,
         "agent_key": agent_key,
         "session_id": sid or path.stem,
-        "title": title,
+        "title": custom_title or (None if is_generic_title(ai_title) else ai_title) or agent_title,
         "cwd": cwd,
         "messages": msgs,
         "source": str(path),
@@ -603,49 +806,62 @@ def parse_claude(path: Path, cfg: dict, agent_name: str = "Claude Code", agent_k
 def parse_codex(path: Path, cfg: dict) -> dict | None:
     msgs = []
     sid = cwd = None
-    skip_roles = {"developer", "system"}
+    ids = codex_file_ids(path)
+    # 取最后一个 UUID：续接文件和原会话文件各自独立成笔记，不再共用 ID 互相覆盖
+    file_sid = ids[-1] if ids else None
+    mx = cfg["max_chars_per_message"]
     for rec in iter_json_lines(read_text(path)):
-        p = rec.get("payload") or {}
+        p = rec.get("payload")
         if not isinstance(p, dict):
             continue
-        if p.get("type") == "session_meta":
-            sid = p.get("id")
-            cwd = p.get("cwd")
+        rt, pt = rec.get("type"), p.get("type")
+        if rt == "session_meta" or pt == "session_meta":
+            # 只取第一条：续接 / fork 出来的文件里可能还带着原会话的 meta
+            sid = sid or p.get("id")
+            cwd = cwd or p.get("cwd")
             continue
-        if rec.get("type") == "response_item":
-            pt = p.get("type")
-            if pt == "message":
-                role = p.get("role") or "user"
-                if role in skip_roles:
-                    continue
-                text = "\n".join(
-                    c.get("text") or ""
-                    for c in (p.get("content") or [])
-                    if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text")
-                ).strip()
-                if text:
-                    msgs.append({
-                        "role": role,
-                        "time": ts_to_local(rec.get("timestamp")),
-                        "text": clip(text, cfg["max_chars_per_message"]),
-                        "thinking": "",
-                        "tools": [],
-                    })
-            elif pt == "function_call":
-                msgs.append({
-                    "role": "assistant",
-                    "time": ts_to_local(rec.get("timestamp")),
-                    "text": "",
-                    "thinking": "",
-                    "tools": [fmt_tool_call(p.get("name") or "tool", p.get("arguments"))],
-                })
-    if not msgs:
+        if rt == "turn_context":
+            cwd = cwd or p.get("cwd")
+            continue
+        if rt != "response_item":
+            continue
+        ts = ts_to_local(rec.get("timestamp"))
+        if pt == "message":
+            role = p.get("role") or "user"
+            if role not in ("user", "assistant"):
+                continue  # developer / system 指令
+            text = "\n".join(
+                c.get("text") or ""
+                for c in (p.get("content") or [])
+                if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text")
+            ).strip()
+            if role == "user":
+                text = clean_codex_user_text(text)
+            if text:
+                msgs.append({"role": role, "time": ts, "text": clip(text, mx), "thinking": "", "tools": []})
+        elif pt == "reasoning":
+            # 多数推理内容是加密的（encrypted_content），只能拿到明文摘要
+            parts = [s.get("text") or "" for s in (p.get("summary") or []) if isinstance(s, dict)]
+            parts += [c.get("text") or "" for c in (p.get("content") or [])
+                      if isinstance(c, dict) and c.get("type") in ("reasoning_text", "text")]
+            thinking = "\n\n".join(x.strip() for x in parts if x.strip())
+            if thinking:
+                msgs.append({"role": "assistant", "time": ts, "text": "",
+                             "thinking": clip(thinking, cfg["max_thinking_chars"]), "tools": []})
+        elif pt in ("function_call", "custom_tool_call", "local_shell_call"):
+            args = p.get("arguments") if "arguments" in p else p.get("input") if "input" in p else p.get("action")
+            msgs.append({"role": "assistant", "time": ts, "text": "", "thinking": "",
+                         "tools": [fmt_tool_call(p.get("name") or pt, args)]})
+    # 没有任何真实用户输入的会话（例如 Codex 自动审批 / 子任务会话）不归档
+    if not any(m["role"] == "user" for m in msgs):
         return None
+    # 和 Claude 一样优先用文件名里的 UUID，避免 fork 会话和原会话撞 ID
+    sid = file_sid or sid or path.stem
     return {
         "agent": "Codex",
         "agent_key": "codex",
-        "session_id": sid or re.sub(r"\.jsonl(\.zst)?$", "", path.name.split("-")[-1]),
-        "title": None,
+        "session_id": sid,
+        "title": codex_title_for(path, sid),
         "cwd": cwd,
         "messages": msgs,
         "source": str(path),
@@ -870,7 +1086,7 @@ def session_times(parsed: dict) -> tuple[datetime, datetime]:
 
 def first_user_line(parsed: dict) -> str:
     for m in parsed["messages"]:
-        if m["role"] == "user" and m["text"].strip():
+        if m["role"] == "user" and m["text"].strip() and not m["text"].startswith("`/"):
             return m["text"].splitlines()[0]
     return ""
 
@@ -887,15 +1103,15 @@ def build_note(parsed: dict, cfg: dict, start_dt: datetime, end_dt: datetime, st
 
     fm_lines = [
         "---",
-        f'title: "{title.replace(chr(34), chr(39))}"',
-        f'agent: "{parsed["agent"]}"',
-        f'session_id: "{parsed["session_id"]}"',
-        f'date: "{start_dt.strftime("%Y-%m-%d")}"',
-        f'updated: "{end_dt.strftime("%Y-%m-%d %H:%M")}"',
-        f'project: "{project.replace(chr(34), chr(39))}"',
-        f'cwd: "{(parsed.get("cwd") or "").replace(chr(34), chr(39))}"',
-        f'messages: {stats["kept"]}',
-        f'source: "{parsed["source"].replace(chr(34), chr(39))}"',
+        f"title: {yq(title)}",
+        f"agent: {yq(parsed['agent'])}",
+        f"session_id: {yq(parsed['session_id'])}",
+        f"date: {yq(start_dt.strftime('%Y-%m-%d'))}",
+        f"updated: {yq(end_dt.strftime('%Y-%m-%d %H:%M'))}",
+        f"project: {yq(project)}",
+        f"cwd: {yq(parsed.get('cwd') or '')}",
+        f"messages: {stats['kept']}",
+        f"source: {yq(parsed['source'])}",
         "tags:",
     ]
     for tg in tags:
@@ -935,21 +1151,56 @@ def build_note(parsed: dict, cfg: dict, start_dt: datetime, end_dt: datetime, st
     return "\n".join(fm_lines) + "\n\n" + "\n".join(body).rstrip() + "\n"
 
 
+FM_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
+
+
+def _yaml_scalar(raw: str) -> str:
+    """解析单行 YAML 标量：新格式按 JSON 解码，兼容旧格式（含未转义的 Windows 反斜杠）。"""
+    raw = raw.strip()
+    if raw.startswith('"'):
+        try:
+            return str(json.loads(raw))
+        except Exception:
+            return raw.strip('"')
+    if len(raw) >= 2 and raw[0] == raw[-1] == "'":
+        return raw[1:-1].replace("''", "'")
+    return raw
+
+
 def parse_note_frontmatter(md: Path) -> dict:
-    text = md.read_text(encoding="utf-8", errors="ignore")
-    def get(key: str, default: str = "") -> str:
-        m = re.search(rf'^{key}:\s*"?([^"\n]+)"?', text, re.M)
-        return m.group(1).strip() if m else default
+    """只解析文件开头 --- 与 --- 之间的 frontmatter，避免误匹配正文内容。"""
+    # utf-8-sig 会去掉部分 Windows 编辑器写入的 BOM，否则开头的 --- 匹配不上
+    text = md.read_text(encoding="utf-8-sig", errors="ignore")
+    m = FM_RE.match(text)
+    fields: dict = {}
+    tags: list = []
+    in_tags = False
+    for line in (m.group(1) if m else "").splitlines():
+        if in_tags:
+            tm = re.match(r"^\s+-\s+(.*)$", line)
+            if tm:
+                tags.append(_yaml_scalar(tm.group(1)))
+                continue
+            in_tags = False
+        km = re.match(r"^([A-Za-z_][\w-]*):\s*(.*)$", line)
+        if not km:
+            continue
+        key, val = km.group(1), km.group(2)
+        if key == "tags" and not val.strip():
+            in_tags = True
+            continue
+        fields[key] = _yaml_scalar(val)
 
     return {
-        "title": get("title") or md.stem,
-        "agent": get("agent"),
-        "date": get("date") or md.name[:10],
-        "updated": get("updated"),
-        "project": get("project"),
-        "messages": get("messages", "0"),
-        "pinned": "  - pinned" in text,
-        "starred": "  - starred" in text,
+        "title": fields.get("title") or md.stem,
+        "agent": fields.get("agent", ""),
+        "session_id": fields.get("session_id", ""),
+        "date": fields.get("date") or md.name[:10],
+        "updated": fields.get("updated", ""),
+        "project": fields.get("project", ""),
+        "messages": fields.get("messages") or "0",
+        "pinned": "pinned" in tags,
+        "starred": "starred" in tags,
     }
 
 
@@ -1086,7 +1337,7 @@ def write_canvas(out_root: Path, agent_stats: dict[str, int], all_items: list[di
 
     canvas = {"nodes": group_nodes + content_nodes, "edges": edges}
     canvas_path = out_root / "AI会话地图.canvas"
-    canvas_path.write_text(json.dumps(canvas, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_if_changed(canvas_path, json.dumps(canvas, ensure_ascii=False, indent=2))
     return canvas_path
 
 
@@ -1162,7 +1413,7 @@ def write_indexes(out_root: Path, cfg: dict) -> None:
             for it in items:
                 lines.append(f"| {it['date']} | {it['link']} | {it['project']} | {it['messages']} |")
             lines.append("")
-        (sub / "_索引.md").write_text("\n".join(lines), encoding="utf-8")
+        write_if_changed(sub / "_索引.md", "\n".join(lines))
 
     total_all = sum(agent_stats.values())
     top_lines = [
@@ -1192,7 +1443,7 @@ def write_indexes(out_root: Path, cfg: dict) -> None:
             f"| {it['date']} | `{it['agent_key']}` | {it['link']} | {it['project']} | {it['messages']} |"
         )
     top_lines.append("")
-    (out_root / "_总索引.md").write_text("\n".join(top_lines), encoding="utf-8")
+    write_if_changed(out_root / "_总索引.md", "\n".join(top_lines))
 
     if cfg.get("generate_canvas", True) and agent_stats:
         write_canvas(out_root, agent_stats, all_items, cfg)
@@ -1217,77 +1468,125 @@ def cmd_discover() -> int:
     return 0
 
 
+def default_log_path() -> Path:
+    system = platform.system()
+    if system == "Darwin":
+        return Path.home() / "Library/Logs/all-agent-obsidian.log"
+    if system == "Windows":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        return base / "all-agent-obsidian" / "all-agent-obsidian.log"
+    base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+    return base / "all-agent-obsidian" / "all-agent-obsidian.log"
+
+
+def setup_log(path: Path) -> None:
+    """后台运行时把输出追加到日志文件；超过 LOG_MAX_BYTES 自动轮转，保留 LOG_KEEP 份。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
+            for i in range(LOG_KEEP - 1, 0, -1):
+                src = path.with_name(f"{path.name}.{i}")
+                if src.exists():
+                    os.replace(src, path.with_name(f"{path.name}.{i + 1}"))
+            os.replace(path, path.with_name(f"{path.name}.1"))
+    except OSError:
+        pass  # Windows 上文件被占用时跳过本次轮转，下次再试
+    fh = open(path, "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = fh
+    print(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} =====")
+
+
+def _launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+
+
+def _remove_launch_agent(label: str) -> bool:
+    plist = Path.home() / f"Library/LaunchAgents/{label}.plist"
+    _launchctl("bootout", f"gui/{os.getuid()}/{label}")
+    if plist.exists():
+        _launchctl("unload", str(plist))  # 兼容旧版 macOS
+        plist.unlink(missing_ok=True)
+        return True
+    return False
+
+
 def cmd_install_schedule(minutes: int) -> int:
     system = platform.system()
     script_path = str(Path(__file__).resolve())
     py_path = sys.executable
+    minutes = max(1, minutes)
+    log_path = default_log_path()
 
     if system == "Darwin":
+        for old in LEGACY_LAUNCHD_LABELS:
+            if _remove_launch_agent(old):
+                print(f"· 已移除旧版定时任务 {old}")
         plist_path = Path.home() / f"Library/LaunchAgents/{LAUNCHD_LABEL}.plist"
         plist_path.parent.mkdir(parents=True, exist_ok=True)
-        seconds = max(60, minutes * 60)
-        log_dir = Path.home() / "Library/Logs"
-        plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{LAUNCHD_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{py_path}</string>
-    <string>{script_path}</string>
-  </array>
-  <key>StartInterval</key><integer>{seconds}</integer>
-  <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>{log_dir}/agentlog-export.log</string>
-  <key>StandardErrorPath</key><string>{log_dir}/agentlog-export.err.log</string>
-  <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
-</dict>
-</plist>
-"""
-        plist_path.write_text(plist_xml, encoding="utf-8")
-        subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
-        res = subprocess.run(["launchctl", "load", str(plist_path)], capture_output=True, text=True)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        plist = {
+            "Label": LAUNCHD_LABEL,
+            "ProgramArguments": [py_path, script_path, "--log", str(log_path)],
+            "StartInterval": minutes * 60,
+            "RunAtLoad": True,
+            "ProcessType": "Background",
+            "LowPriorityIO": True,
+            # 正常输出由脚本自己写进轮转日志；这里只兜底 Python 启动前的崩溃
+            "StandardErrorPath": str(log_path.with_name("all-agent-obsidian.launchd.err.log")),
+            "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+        }
+        domain = f"gui/{os.getuid()}"
+        _launchctl("bootout", f"{domain}/{LAUNCHD_LABEL}")
+        plist_path.write_bytes(plistlib.dumps(plist))
+        res = None
+        for _ in range(3):  # bootout 是异步的，紧接着 bootstrap 偶尔会报 I/O error，重试即可
+            res = _launchctl("bootstrap", domain, str(plist_path))
+            if res.returncode == 0:
+                break
+            time.sleep(1)
+        if res.returncode != 0:
+            res = _launchctl("load", "-w", str(plist_path))  # 旧版 macOS 回退
         if res.returncode == 0:
             print(f"✓ 已安装 macOS LaunchAgent：每 {minutes} 分钟同步一次 ({plist_path})")
+            print(f"  Python：{py_path}")
+            print(f"  日志：{log_path}（超过 1MB 自动轮转，保留 {LOG_KEEP} 份）")
             return 0
-        print(f"✗ launchctl load 失败：{res.stderr}")
+        print(f"✗ launchctl 失败：{(res.stderr or res.stdout).strip()}")
         return 1
 
     if system == "Windows":
-        cmd = [
-            "schtasks", "/Create", "/F",
-            "/SC", "MINUTE", "/MO", str(max(1, minutes)),
-            "/TN", WIN_TASK_NAME,
-            "/TR", f'"{py_path}" "{script_path}"',
-        ]
+        exe = Path(py_path)
+        pyw = exe.with_name("pythonw.exe")
+        runner = pyw if pyw.exists() else exe
+        tr = f'"{runner}" "{script_path}" --log "{log_path}"'
+        if len(tr) > 261:
+            print(f"⚠ 任务命令长度 {len(tr)} 超过 schtasks 的 261 字符上限，可能创建失败；建议把项目放到更短的路径")
+        cmd = ["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", str(minutes), "/TN", WIN_TASK_NAME, "/TR", tr]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode == 0:
             print(f"✓ 已安装 Windows 任务计划程序 '{WIN_TASK_NAME}'：每 {minutes} 分钟同步一次")
+            if runner != pyw:
+                print("  ⚠ 没找到 pythonw.exe，后台运行时可能会闪一下命令行窗口")
+            print(f"  日志：{log_path}")
             return 0
-        print(f"✗ schtasks 失败：{res.stderr}")
+        print(f"✗ schtasks 失败：{(res.stderr or res.stdout).strip()}")
         return 1
 
-    print(f"当前系统 {system} 请使用 cron：*/{minutes} * * * * {py_path} {script_path}")
+    print(f"当前系统 {system} 请使用 cron：*/{minutes} * * * * {py_path} {script_path} --log {log_path}")
     return 0
 
 
 def cmd_uninstall_schedule() -> int:
     system = platform.system()
     if system == "Darwin":
-        plist_path = Path.home() / f"Library/LaunchAgents/{LAUNCHD_LABEL}.plist"
-        if plist_path.exists():
-            subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
-            plist_path.unlink(missing_ok=True)
-            print(f"✓ 已卸载 macOS LaunchAgent：{plist_path}")
-        else:
-            print("· 未找到已安装的 LaunchAgent")
+        removed = [lb for lb in (LAUNCHD_LABEL, *LEGACY_LAUNCHD_LABELS) if _remove_launch_agent(lb)]
+        print(f"✓ 已卸载 macOS LaunchAgent：{', '.join(removed)}" if removed else "· 未找到已安装的 LaunchAgent")
         return 0
     if system == "Windows":
         res = subprocess.run(["schtasks", "/Delete", "/F", "/TN", WIN_TASK_NAME], capture_output=True, text=True)
         print("✓ 已卸载 Windows 定时任务" if res.returncode == 0 else f"· {res.stderr.strip()}")
         return 0
+    print("· 请手动从 crontab 中删除对应的行")
     return 0
 
 
@@ -1313,17 +1612,131 @@ def build_active_parsers(cfg: dict) -> dict[str, tuple]:
     return active
 
 
+def acquire_sync_lock():
+    """整轮同步加进程锁：手动运行和后台任务重叠时，后启动的一方直接跳过，避免抢 .state.json 和笔记文件。
+
+    返回锁的文件描述符；锁被占用返回 None；锁文件建不了（如目录只读）返回 -1，此时不阻止同步。
+    """
+    try:
+        fd = os.open(str(LOCK_PATH), os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return -1
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def release_sync_lock(fd) -> None:
+    if fd is None or fd < 0:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    os.close(fd)
+
+
+def sync_one(f: Path, agent: str, parser, cfg: dict, out_root: Path, cutoff: datetime,
+             dry_run: bool, force: bool, cache: dict | None = None) -> tuple[str, Path, int] | None:
+    """处理单个会话文件。返回 (状态, 笔记路径, 消息数)，状态为 new/upd/skip/dry；不需要处理时返回 None。
+
+    cache 为 {"sig", "old", "new"}：源文件 mtime/size/签名/元数据都没变、且笔记还在时，直接跳过解析。
+    """
+    try:
+        st = f.stat()
+    except OSError:
+        return None
+    if datetime.fromtimestamp(st.st_mtime).astimezone() < cutoff:
+        return None
+
+    key = f"{agent}\t{f}"
+    fp: dict = {}
+    if cache is not None:
+        fp = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "sig": cache["sig"], "meta": meta_fingerprint(agent, f)}
+        prev = cache["old"].get(key)
+        if not force and prev and all(prev.get(k) == v for k, v in fp.items()):
+            if prev.get("note") is None:  # 上次就解析不出消息
+                cache["new"][key] = prev
+                return None
+            note_path = out_root / prev["note"]
+            if note_path.exists():
+                cache["new"][key] = prev
+                return "skip", note_path, int(prev.get("msgs") or 0)
+
+    parsed = parser(f, cfg)
+    if not parsed or not parsed["messages"]:
+        if cache is not None:
+            cache["new"][key] = dict(fp, note=None)
+        return None
+    parsed["messages"] = compact_messages(parsed["messages"])
+    start_dt, end_dt = session_times(parsed)
+    if end_dt < cutoff:
+        return None
+
+    total = len(parsed["messages"])
+    limit = cfg["max_messages_per_session"]
+    kept = parsed["messages"][-limit:] if (limit and limit > 0) else parsed["messages"]
+    stats = {"total": total, "kept": len(kept), "dropped": max(0, total - len(kept))}
+    parsed["messages"] = kept
+
+    out_dir = out_root / agent / start_dt.strftime("%Y-%m")
+    sid_tail = parsed["session_id"][-6:]
+    name = (
+        f"{start_dt.strftime('%Y-%m-%d')} "
+        f"{slug(parsed.get('title') or first_user_line(parsed) or parsed['session_id'], 50)} "
+        f"{sid_tail}.md"
+    )
+    out_path = out_dir / name
+    content = build_note(parsed, cfg, start_dt, end_dt, stats)
+
+    def remember() -> None:
+        if cache is not None:
+            cache["new"][key] = dict(fp, note=out_path.relative_to(out_root).as_posix(), msgs=len(kept))
+
+    if not force and out_path.exists():
+        if out_path.read_text(encoding="utf-8", errors="ignore") == content:
+            remember()
+            return "skip", out_path, len(kept)
+    if dry_run:
+        return "dry", out_path, len(kept)
+
+    # 标题变化会让文件名变化，需要清理旧文件；但只删 session_id 完全一致的，避免误删后缀碰巧相同的其他会话
+    if out_dir.exists():
+        for stale in out_dir.glob(f"* {glob.escape(sid_tail)}.md"):
+            if stale != out_path and same_session(parse_note_frontmatter(stale)["session_id"], parsed["session_id"]):
+                stale.unlink(missing_ok=True)
+    is_new = not out_path.exists()
+    atomic_write(out_path, content)
+    remember()
+    return ("new" if is_new else "upd"), out_path, len(kept)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="all-agent-obsidian: 跨平台全 AI Agent 会话归档到 Obsidian")
     ap.add_argument("--days", type=int, help="回溯天数（默认读 config.json）")
     ap.add_argument("--agent", action="append", help="只处理指定 agent，可重复")
     ap.add_argument("--dry-run", action="store_true", help="只统计不写文件")
-    ap.add_argument("--force", action="store_true", help="忽略增量判断，全部重写")
+    ap.add_argument("--force", action="store_true", help="忽略增量缓存，全部重新解析并重写")
     ap.add_argument("--reindex-only", action="store_true", help="仅刷新索引与 AI会话地图.canvas")
     ap.add_argument("--discover", action="store_true", help="扫描本机已安装的 Agent 日志目录")
     ap.add_argument("--install-schedule", type=int, metavar="MINUTES", help="安装/更新后台定时同步（分钟）")
     ap.add_argument("--uninstall-schedule", action="store_true", help="卸载后台定时同步")
+    ap.add_argument("--log", metavar="FILE", help="把输出追加到日志文件（自动轮转），后台定时任务使用")
     args = ap.parse_args()
+    if args.log:
+        setup_log(Path(os.path.expanduser(args.log)))
 
     if args.discover:
         return cmd_discover()
@@ -1332,6 +1745,17 @@ def main() -> int:
     if args.uninstall_schedule:
         return cmd_uninstall_schedule()
 
+    lock = acquire_sync_lock()
+    if lock is None:
+        print("· 另一个同步进程正在运行，本轮跳过")
+        return 0
+    try:
+        return run_sync(args)
+    finally:
+        release_sync_lock(lock)
+
+
+def run_sync(args) -> int:
     cfg = load_cfg()
     vault = Path(os.path.expanduser(cfg["vault"]))
     out_root = vault / cfg["out_dir"]
@@ -1355,7 +1779,8 @@ def main() -> int:
     active_parsers = build_active_parsers(cfg)
     wanted = args.agent or list(agent_paths.keys())
 
-    total_new = total_upd = total_skip = 0
+    total_new = total_upd = total_skip = total_err = 0
+    cache = {"sig": render_signature(cfg), "old": load_state(), "new": {}}
     per_agent: dict[str, int] = {}
 
     for agent in wanted:
@@ -1371,71 +1796,47 @@ def main() -> int:
                 if not f.is_file() or not any(str(f).endswith(s) for s in suffixes):
                     continue
                 try:
-                    mtime = datetime.fromtimestamp(f.stat().st_mtime).astimezone()
-                except Exception:
+                    res = sync_one(f, agent, parser, cfg, out_root, cutoff, args.dry_run, args.force, cache)
+                except Exception as e:  # 单个文件出错不影响整轮同步
+                    total_err += 1
+                    print(f"✗ 处理失败 {agent:>11} | {f} | {type(e).__name__}: {e}", file=sys.stderr)
                     continue
-                if mtime < cutoff:
+                if res is None:
                     continue
-                parsed = parser(f, cfg)
-                if not parsed or not parsed["messages"]:
-                    continue
-                parsed["messages"] = compact_messages(parsed["messages"])
-                start_dt, end_dt = session_times(parsed)
-                if end_dt < cutoff:
-                    continue
-
-                total = len(parsed["messages"])
-                limit = cfg["max_messages_per_session"]
-                kept = parsed["messages"][-limit:] if (limit and limit > 0) else parsed["messages"]
-                stats = {"total": total, "kept": len(kept), "dropped": max(0, total - len(kept))}
-                parsed["messages"] = kept
-
-                out_dir = out_root / agent / start_dt.strftime("%Y-%m")
-                sid_tail = parsed["session_id"][-6:]
-                name = (
-                    f"{start_dt.strftime('%Y-%m-%d')} "
-                    f"{slug(parsed.get('title') or first_user_line(parsed) or parsed['session_id'], 50)} "
-                    f"{sid_tail}.md"
-                )
-                out_path = out_dir / name
-                content = build_note(parsed, cfg, start_dt, end_dt, stats)
-                digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-
-                if out_path.exists() and not args.force:
-                    old = out_path.read_text(encoding="utf-8", errors="ignore")
-                    if hashlib.sha256(old.encode("utf-8")).hexdigest() == digest:
-                        total_skip += 1
-                        per_agent[agent] = per_agent.get(agent, 0) + 1
-                        continue
-
-                if args.dry_run:
-                    print(f"[dry] {agent:>11} | {len(kept):>3} msgs | {out_path.relative_to(vault)}")
+                status, out_path, n_msgs = res
+                per_agent[agent] = per_agent.get(agent, 0) + 1
+                rel = out_path.relative_to(vault)
+                if status == "skip":
+                    total_skip += 1
+                elif status == "dry":
+                    print(f"[dry] {agent:>11} | {n_msgs:>3} msgs | {rel}")
                 else:
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    for stale in out_dir.glob(f"* {sid_tail}.md"):
-                        if stale != out_path:
-                            stale.unlink(missing_ok=True)
-                    is_new = not out_path.exists()
-                    out_path.write_text(content, encoding="utf-8")
-                    print(f"{'新增' if is_new else '更新'} {agent:>11} | {len(kept):>3} msgs | {out_path.relative_to(vault)}")
-                    if is_new:
+                    print(f"{'新增' if status == 'new' else '更新'} {agent:>11} | {n_msgs:>3} msgs | {rel}")
+                    if status == "new":
                         total_new += 1
                     else:
                         total_upd += 1
-                per_agent[agent] = per_agent.get(agent, 0) + 1
 
     if not args.dry_run:
+        # 本轮没扫到的条目（超出回溯窗口、被 --agent 过滤）只要源文件还在就保留
+        merged = {k: v for k, v in cache["old"].items()
+                  if k not in cache["new"] and Path(k.split("\t", 1)[-1]).exists()}
+        merged.update(cache["new"])
+        save_state(merged)
         write_indexes(out_root, cfg)
 
     print("\n" + "=" * 60)
-    print(f"新增 {total_new} 篇 · 更新 {total_upd} 篇 · 跳过（无变化）{total_skip} 篇")
+    summary = f"新增 {total_new} 篇 · 更新 {total_upd} 篇 · 跳过（无变化）{total_skip} 篇"
+    if total_err:
+        summary += f" · 失败 {total_err} 个（详见上方 ✗ 日志）"
+    print(summary)
     for a, n in sorted(per_agent.items(), key=lambda x: -x[1]):
         print(f"  {a:>12}: {n}")
     print(f"总索引：{out_root / '_总索引.md'}")
     print(f"数据库视图：{out_root / 'Agent会话库.base'}")
     if cfg.get("generate_canvas", True):
         print(f"可视化地图：{out_root / 'AI会话地图.canvas'}")
-    return 0
+    return 1 if total_err else 0
 
 
 if __name__ == "__main__":
