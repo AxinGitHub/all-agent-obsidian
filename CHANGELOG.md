@@ -42,7 +42,8 @@
 
 - 用户消息去掉 `<system-reminder>`、`<task-notification>`、本地命令输出、`Caveat: ...`、`[Request interrupted by user...]`。
 - 斜杠命令压成一行，例如 `` `/model opus` ``；生成标题时跳过斜杠命令。
-- 标题优先级：自定义标题 → `ai-title` / `summary` → agent 名 → 首条用户消息。`Coding session` 等占位标题会被忽略。
+- 标题优先级：自定义标题 → `ai-title` / `summary` → agent 名 → 首条用户消息。`Coding session`、`Side chat` 等占位标题会被忽略。
+- side chat、fork 和 resume 生成的文件会复制父会话的历史（这部分记录带父会话的 `sessionId`），现在只归档本会话自己的消息，不再和父会话笔记重复；文件里还没有本会话自己的对话、且父会话文件仍在时，整个文件不归档。
 
 ### 通用
 

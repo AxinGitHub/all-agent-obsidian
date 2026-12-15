@@ -473,7 +473,7 @@ def same_session(a: str, b: str) -> bool:
     return len(short) >= 12 and long_.endswith("-" + short)
 
 
-GENERIC_TITLES = {"coding session", "new session", "new chat", "untitled", "session", "chat"}
+GENERIC_TITLES = {"coding session", "side chat", "new session", "new chat", "untitled", "session", "chat"}
 
 
 def is_generic_title(t) -> bool:
@@ -738,7 +738,26 @@ def parse_claude(path: Path, cfg: dict, agent_name: str = "Claude Code", agent_k
     msgs = []
     cwd = sid = None
     custom_title = ai_title = agent_title = None
-    for rec in iter_json_lines(read_text(path)):
+    recs = list(iter_json_lines(read_text(path)))
+    # side chat / fork / resume 出来的文件会复制父会话的历史，这部分记录带的是父会话的 sessionId。
+    # 只要文件里有本会话自己的消息，就只保留本会话的消息，避免和父会话笔记重复
+    own = path.stem if re.fullmatch(UUID_RE, path.stem) else None
+    has_own = bool(own) and any(
+        r.get("sessionId") == own and r.get("type") in ("user", "assistant") for r in recs
+    )
+    if own and not has_own:
+        # 对话全部来自另一个会话（例如还没开始聊的 side chat）：父会话文件还在，就不重复归档
+        ids = [r.get("sessionId") for r in recs if r.get("type") in ("user", "assistant") and r.get("sessionId")]
+        if ids:
+            parent = max(set(ids), key=ids.count)
+            if parent != own and (
+                (path.parent / f"{parent}.jsonl").exists()
+                or any(path.parent.parent.glob(f"*/{parent}.jsonl"))
+            ):
+                return None
+    for rec in recs:
+        if has_own and rec.get("type") in ("user", "assistant") and rec.get("sessionId") not in (None, own):
+            continue
         # 子代理（sidechain）和元信息记录不属于主对话：跳过，避免和父会话共用 session_id 导致笔记互相覆盖
         if rec.get("isSidechain") or rec.get("isMeta"):
             continue
@@ -796,7 +815,7 @@ def parse_claude(path: Path, cfg: dict, agent_name: str = "Claude Code", agent_k
         "agent": agent_name,
         "agent_key": agent_key,
         "session_id": sid or path.stem,
-        "title": custom_title or (None if is_generic_title(ai_title) else ai_title) or agent_title,
+        "title": next((t for t in (custom_title, ai_title, agent_title) if not is_generic_title(t)), None),
         "cwd": cwd,
         "messages": msgs,
         "source": str(path),
