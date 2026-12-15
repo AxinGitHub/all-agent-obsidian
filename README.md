@@ -11,6 +11,7 @@
    - 思考过程自动折进 `> [!thinking]- 思考过程`
    - 工具调用自动折进 `> [!tool]- 工具调用（N 次）`
    - 默认完整保留长回复（不截断），自动过滤系统提示词与子代理噪音
+   - 默认自动脱敏：API Key、AWS / GitHub / Slack / Google 凭据、JWT、PEM 私钥写入前替换为 `‹已脱敏:类型›`（`config.json` 里设 `"redact_secrets": false` 可关闭）
 3. **三视图浏览**
    - Markdown 总索引 & 各 Agent 分索引（`_总索引.md` / `_索引.md`）
    - Obsidian Bases 数据库视图（`Agent会话库.base`）
@@ -40,6 +41,12 @@ python3 all_agent_obsidian.py --install-schedule 30
 
 # 6. 卸载后台定时任务
 python3 all_agent_obsidian.py --uninstall-schedule
+
+# 7. 排查问题：打印原本静默忽略的异常（也可设环境变量 AAO_VERBOSE=1）
+python3 all_agent_obsidian.py --dry-run -v
+
+# 8. 运行样例测试（只用标准库，不碰真实数据）
+python3 -m unittest discover -s tests -v
 ```
 
 ## Windows 使用说明

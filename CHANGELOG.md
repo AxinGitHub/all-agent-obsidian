@@ -2,7 +2,7 @@
 
 ## 2026-12-14
 
-涉及 `all_agent_obsidian.py`、`README.md`、`.gitignore`，分为四部分：数据正确性修复、增量缓存、解析器改进、定时任务改进。
+涉及 `all_agent_obsidian.py`、`README.md`、`.gitignore`、`config.example.json`、`SKILL.md` 和新增的 `tests/`，分为五部分：数据正确性修复、增量缓存、解析器改进、定时任务改进、脱敏 / 调试日志 / 测试。
 
 ---
 
@@ -59,6 +59,19 @@
   - Windows：`%LOCALAPPDATA%\all-agent-obsidian\all-agent-obsidian.log`
   - Linux：`~/.local/state/all-agent-obsidian/all-agent-obsidian.log`
 
+## 五、脱敏、调试日志与测试
+
+- **敏感信息脱敏**（新配置项 `redact_secrets`，默认开启）：写入笔记前，把消息正文、思考过程、工具调用摘要和标题里的凭据替换成 `‹已脱敏:类型›`，不保留任何原始字符。只匹配格式特征明确的凭据，宁可漏掉也不误伤正文：
+  - `sk-` 开头且含数字的 API Key（`sk-learn-...` 这类普通词不受影响）、AWS Access Key、GitHub / Slack Token、Google API Key、JWT、PEM 私钥。
+  - 设为 `false` 可关闭。该配置项计入渲染签名，改动后会自动重新生成笔记。
+- **调试日志**：新增 `-v` / `--verbose`（或环境变量 `AAO_VERBOSE=1`）。原本静默忽略的异常（zstd 解压、增量缓存损坏、Antigravity 接口、WorkBuddy 数据库、JSON 解析、日志轮转等）会打印 `[debug]` 行到 stderr；默认不输出。
+- zstd 三种解压方式都失败时，总是打印 `⚠ 无法解压` 提示，不再悄悄丢掉会话。
+- **样例测试**：新增 `tests/test_parsers.py`，只用标准库，20 个用例覆盖 Claude（含 side chat / fork）、Codex（注入内容过滤）、Cline、Aider、清洗函数、YAML 转义、脱敏和单文件同步 + 增量缓存。样例都在临时目录生成，不碰真实数据：
+  ```bash
+  python3 -m unittest discover -s tests -v
+  ```
+- `SKILL.md`：去掉 `/path/to/` 占位路径，改为说明脚本位置和查找方法；手动归档时也要求替换凭据。
+
 ---
 
 ## 升级提示
@@ -71,8 +84,5 @@
 
 ## 尚未完成
 
-- 静默吞掉的异常（`except Exception: pass`）改为可选的详细日志
-- 解析器样例测试
-- 敏感信息脱敏
-- `SKILL.md` 中的占位路径
 - 通用解析器解析不出消息时的兜底笔记；Aider 的扫描目录
+- 脱敏只覆盖常见凭据格式，密码、内网地址等没有固定格式的内容不会被识别

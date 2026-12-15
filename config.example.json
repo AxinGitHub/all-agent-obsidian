@@ -10,6 +10,7 @@
   "generate_canvas": true,
   "canvas_recent_per_agent": 5,
   "skip_workbuddy_automations": true,
+  "redact_secrets": true,
   "agents": {
     "antigravity": [
       "~/.gemini/antigravity/brain"

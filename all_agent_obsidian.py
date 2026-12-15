@@ -52,6 +52,13 @@ LEGACY_LAUNCHD_LABELS = ("com.xx.agentlog-export",)  # 旧版本安装的 label�
 WIN_TASK_NAME = "AllAgentObsidianSync"
 LOG_MAX_BYTES = 1_000_000
 LOG_KEEP = 3
+VERBOSE = os.environ.get("AAO_VERBOSE", "").strip().lower() not in ("", "0", "false", "no")
+
+
+def debug(msg: str) -> None:
+    """--verbose 或 AAO_VERBOSE=1 时，把原本静默忽略的异常打印到 stderr；默认不输出。"""
+    if VERBOSE:
+        print(f"[debug] {msg}", file=sys.stderr)
 
 DISCOVERY_CANDIDATES = {
     "antigravity": ["~/.gemini/antigravity/brain"],
@@ -90,6 +97,7 @@ def load_cfg() -> dict:
     cfg.setdefault("generate_canvas", True)
     cfg.setdefault("canvas_recent_per_agent", 5)
     cfg.setdefault("skip_workbuddy_automations", True)
+    cfg.setdefault("redact_secrets", True)
     cfg.setdefault("agents", {})
     cfg.setdefault("custom_agents", [])
     return cfg
@@ -113,22 +121,30 @@ def decompress_zstd(path: Path, raw: bytes) -> str:
             res = subprocess.run([ZSTD, "-dc", str(path)], capture_output=True, timeout=120)
             if res.returncode == 0:
                 return res.stdout.decode("utf-8", "ignore")
-        except Exception:
-            pass
+            debug(f"zstd 命令解压失败（退出码 {res.returncode}）{path}")
+        except Exception as e:
+            debug(f"zstd 命令调用失败 {path}: {e}")
     # 2. Python 3.14+ 内置 compression.zstd
     try:
         from compression import zstd as std_zstd  # type: ignore
         return std_zstd.decompress(raw).decode("utf-8", "ignore")
-    except Exception:
+    except ImportError:
         pass
+    except Exception as e:
+        debug(f"compression.zstd 解压失败 {path}: {e}")
     # 3. 可选第三方 zstandard 包
     try:
         import zstandard as zstd_lib  # type: ignore
         dctx = zstd_lib.ZstdDecompressor()
         with dctx.stream_reader(raw) as reader:
             return reader.read().decode("utf-8", "ignore")
-    except Exception:
-        return ""
+    except ImportError:
+        pass
+    except Exception as e:
+        debug(f"zstandard 解压失败 {path}: {e}")
+    # 解压失败会直接丢掉这个会话，所以总是提示（解析结果进了增量缓存，源文件不变就只提示一次）
+    print(f"⚠ 无法解压，已跳过 {path}（安装 zstd 命令或 Python 包 zstandard 可解决）", file=sys.stderr)
+    return ""
 
 
 def read_text(path: Path) -> str:
@@ -271,8 +287,8 @@ def write_if_changed(path: Path, content: str) -> bool:
     try:
         if path.exists() and path.read_text(encoding="utf-8", errors="ignore") == content:
             return False
-    except OSError:
-        pass
+    except OSError as e:
+        debug(f"读取旧文件失败，直接覆盖 {path}: {e}")
     atomic_write(path, content)
     return True
 
@@ -284,8 +300,11 @@ def load_state() -> dict:
         data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("version") == STATE_VERSION and isinstance(data.get("files"), dict):
             return data["files"]
-    except (OSError, ValueError):
+        debug(f"增量缓存 {STATE_PATH.name} 版本不匹配，将全部重新解析")
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError) as e:
+        debug(f"增量缓存 {STATE_PATH.name} 读取失败，将全部重新解析: {e}")
     return {}
 
 
@@ -296,7 +315,7 @@ def save_state(files: dict) -> None:
 def render_signature(cfg: dict) -> str:
     """影响笔记内容的配置项 + 脚本自身内容的哈希：改了配置或升级了脚本，缓存自动失效。"""
     keys = ("out_dir", "max_chars_per_message", "max_messages_per_session", "fold_thinking",
-            "fold_tools", "max_thinking_chars", "skip_workbuddy_automations")
+            "fold_tools", "max_thinking_chars", "skip_workbuddy_automations", "redact_secrets")
     h = hashlib.sha256(json.dumps({k: cfg.get(k) for k in keys}, sort_keys=True, ensure_ascii=False).encode("utf-8"))
     try:
         h.update(Path(__file__).read_bytes())
@@ -331,7 +350,8 @@ def load_antigravity_meta() -> dict:
     if AGY_META_FILE.exists():
         try:
             meta = json.loads(AGY_META_FILE.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as e:
+            debug(f"Antigravity 标题缓存读取失败: {e}")
             meta = {}
 
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
@@ -375,8 +395,8 @@ def load_antigravity_meta() -> dict:
                 if not page_token:
                     break
             write_if_changed(AGY_META_FILE, json.dumps(meta, ensure_ascii=False, indent=2))
-        except Exception:
-            pass
+        except Exception as e:
+            debug(f"Antigravity 会话列表接口调用失败，沿用本地缓存的标题: {type(e).__name__}: {e}")
     _AGY_META_CACHE = meta
     return meta
 
@@ -401,8 +421,8 @@ def load_workbuddy_meta() -> dict:
                     "is_automation": bool(is_auto),
                     "deleted": deleted_at is not None,
                 }
-        except Exception:
-            pass
+        except Exception as e:
+            debug(f"WorkBuddy 数据库读取失败 {db}: {e}")
     _WB_META_CACHE = meta
     return meta
 
@@ -891,7 +911,8 @@ def parse_cline(path: Path, cfg: dict, agent_name: str = "Cline", agent_key: str
     """解析 Cline / Roo Code 的 api_conversation_history.json。"""
     try:
         data = json.loads(read_text(path))
-    except Exception:
+    except Exception as e:
+        debug(f"JSON 解析失败 {path}: {e}")
         return None
     if not isinstance(data, list):
         return None
@@ -939,7 +960,8 @@ def parse_continue(path: Path, cfg: dict) -> dict | None:
     """解析 Continue.dev 的 ~/.continue/sessions/*.json。"""
     try:
         data = json.loads(read_text(path))
-    except Exception:
+    except Exception as e:
+        debug(f"JSON 解析失败 {path}: {e}")
         return None
     if not isinstance(data, dict):
         return None
@@ -1091,6 +1113,40 @@ def compact_messages(msgs: list[dict]) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------- 敏感信息脱敏
+# 只匹配格式特征明确的凭据，宁可漏掉也不误伤正文；替换成 ‹已脱敏:类型›，不保留任何原始字符
+_NB = r"(?<![A-Za-z0-9])"
+SECRET_PATTERNS = (
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)),
+    ("api-key", re.compile(_NB + r"sk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}")),
+    ("aws-key", re.compile(_NB + r"AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("github-token", re.compile(_NB + r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")),
+    ("slack-token", re.compile(_NB + r"xox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("google-api-key", re.compile(_NB + r"AIza[0-9A-Za-z_-]{35}")),
+    ("jwt", re.compile(_NB + r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
+)
+
+
+def redact_secrets(s: str) -> str:
+    if not s:
+        return s
+    for label, rx in SECRET_PATTERNS:
+        s = rx.sub(f"‹已脱敏:{label}›", s)
+    return s
+
+
+def redact_parsed(parsed: dict) -> None:
+    """把会话里的 API Key、Token、私钥替换掉，避免明文进入笔记库（笔记库通常会同步到云端）。"""
+    for m in parsed["messages"]:
+        for k in ("text", "thinking"):
+            if isinstance(m.get(k), str):
+                m[k] = redact_secrets(m[k])
+        if m.get("tools"):
+            m["tools"] = [redact_secrets(t) if isinstance(t, str) else t for t in m["tools"]]
+    if isinstance(parsed.get("title"), str):
+        parsed["title"] = redact_secrets(parsed["title"])
+
+
 def session_times(parsed: dict) -> tuple[datetime, datetime]:
     times = [m["time"] for m in parsed["messages"] if m.get("time")]
     if times:
@@ -1098,7 +1154,8 @@ def session_times(parsed: dict) -> tuple[datetime, datetime]:
     try:
         mt = datetime.fromtimestamp(Path(parsed["source"]).stat().st_mtime).astimezone()
         return mt, mt
-    except Exception:
+    except Exception as e:
+        debug(f"会话没有时间戳，源文件也读不到 mtime，使用当前时间 {parsed.get('source')}: {e}")
         now = datetime.now().astimezone()
         return now, now
 
@@ -1508,8 +1565,8 @@ def setup_log(path: Path) -> None:
                 if src.exists():
                     os.replace(src, path.with_name(f"{path.name}.{i + 1}"))
             os.replace(path, path.with_name(f"{path.name}.1"))
-    except OSError:
-        pass  # Windows 上文件被占用时跳过本次轮转，下次再试
+    except OSError as e:
+        debug(f"日志轮转跳过，下次再试: {e}")  # Windows 上文件被占用时常见
     fh = open(path, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = fh
     print(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} =====")
@@ -1700,6 +1757,8 @@ def sync_one(f: Path, agent: str, parser, cfg: dict, out_root: Path, cutoff: dat
             cache["new"][key] = dict(fp, note=None)
         return None
     parsed["messages"] = compact_messages(parsed["messages"])
+    if cfg.get("redact_secrets", True):
+        redact_parsed(parsed)
     start_dt, end_dt = session_times(parsed)
     if end_dt < cutoff:
         return None
@@ -1743,6 +1802,7 @@ def sync_one(f: Path, agent: str, parser, cfg: dict, out_root: Path, cutoff: dat
 
 
 def main() -> int:
+    global VERBOSE
     ap = argparse.ArgumentParser(description="all-agent-obsidian: 跨平台全 AI Agent 会话归档到 Obsidian")
     ap.add_argument("--days", type=int, help="回溯天数（默认读 config.json）")
     ap.add_argument("--agent", action="append", help="只处理指定 agent，可重复")
@@ -1753,7 +1813,9 @@ def main() -> int:
     ap.add_argument("--install-schedule", type=int, metavar="MINUTES", help="安装/更新后台定时同步（分钟）")
     ap.add_argument("--uninstall-schedule", action="store_true", help="卸载后台定时同步")
     ap.add_argument("--log", metavar="FILE", help="把输出追加到日志文件（自动轮转），后台定时任务使用")
+    ap.add_argument("-v", "--verbose", action="store_true", help="打印原本静默忽略的异常，排查问题用（也可设环境变量 AAO_VERBOSE=1）")
     args = ap.parse_args()
+    VERBOSE = VERBOSE or args.verbose
     if args.log:
         setup_log(Path(os.path.expanduser(args.log)))
 

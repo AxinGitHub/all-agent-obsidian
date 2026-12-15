@@ -78,9 +78,10 @@ tags:
 > - `tool_name` — brief summary
 ```
 
-5. If you have shell access, refresh indexes and the Canvas map:
+5. Never write API keys, tokens, passwords or private keys into the note. Replace them with `‹已脱敏:<type>›` (e.g. `‹已脱敏:api-key›`) — the sync script does the same for auto-synced notes.
+6. If you have shell access, refresh indexes and the Canvas map. The script is `all_agent_obsidian.py` in the repo root. When this skill is used from the repo, it is two levels above this file (`../../all_agent_obsidian.py`); otherwise locate it first (e.g. `find ~ -name all_agent_obsidian.py -not -path '*/node_modules/*' 2>/dev/null | head -1`). Use `python` instead of `python3` on Windows.
    ```bash
-   python3 /path/to/all-agent-obsidian/all_agent_obsidian.py --reindex-only
+   python3 "<repo>/all_agent_obsidian.py" --reindex-only
    ```
 
 ## Workflow 2: Distill Reusable Knowledge into `02_知识库/`
