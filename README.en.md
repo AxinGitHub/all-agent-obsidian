@@ -10,6 +10,7 @@ A single Python script with zero third-party dependencies, with scheduled backgr
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![Obsidian](https://img.shields.io/badge/Obsidian-ready-7C3AED?logo=obsidian&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-blue)
 
 [简体中文](README.md) · **English**
 
@@ -229,3 +230,7 @@ python3 -m unittest discover -s tests -v
 Tests use only the standard library and synthetic fixtures; they never touch your real sessions.
 
 See [CHANGELOG.md](CHANGELOG.md) for changes. Issues and PRs are welcome, especially parsers for new agents.
+
+## 📄 License
+
+[MIT](LICENSE)

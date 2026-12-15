@@ -10,6 +10,7 @@
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![Obsidian](https://img.shields.io/badge/Obsidian-ready-7C3AED?logo=obsidian&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-blue)
 
 **简体中文** · [English](README.en.md)
 
@@ -227,3 +228,7 @@ python3 -m unittest discover -s tests -v
 测试只用标准库和构造的样例数据，不会读取你的真实会话。
 
 改动记录见 [CHANGELOG.md](CHANGELOG.md)。欢迎提 Issue 和 PR，尤其是新 Agent 的解析器。
+
+## 📄 许可证
+
+[MIT](LICENSE)
