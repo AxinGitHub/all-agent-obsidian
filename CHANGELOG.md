@@ -66,11 +66,14 @@
   - 设为 `false` 可关闭。该配置项计入渲染签名，改动后会自动重新生成笔记。
 - **调试日志**：新增 `-v` / `--verbose`（或环境变量 `AAO_VERBOSE=1`）。原本静默忽略的异常（zstd 解压、增量缓存损坏、Antigravity 接口、WorkBuddy 数据库、JSON 解析、日志轮转等）会打印 `[debug]` 行到 stderr；默认不输出。
 - zstd 三种解压方式都失败时，总是打印 `⚠ 无法解压` 提示，不再悄悄丢掉会话。
-- **样例测试**：新增 `tests/test_parsers.py`，只用标准库，20 个用例覆盖 Claude（含 side chat / fork）、Codex（注入内容过滤）、Cline、Aider、清洗函数、YAML 转义、脱敏和单文件同步 + 增量缓存。样例都在临时目录生成，不碰真实数据：
+- **样例测试**：新增 `tests/test_parsers.py`，只用标准库，24 个用例覆盖 Claude（含 side chat / fork）、Codex（注入内容过滤）、Cline、Aider、清洗函数、YAML 转义、脱敏和单文件同步 + 增量缓存。样例都在临时目录生成，不碰真实数据：
   ```bash
   python3 -m unittest discover -s tests -v
   ```
 - `SKILL.md`：去掉 `/path/to/` 占位路径，改为说明脚本位置和查找方法；手动归档时也要求替换凭据。
+- **通用解析器不再生成兜底笔记**：`generic_jsonl` 认不出任何消息时默认跳过，不再把整个文件存成一条 `log`（之前 `~/.gemini/logs/install.log` 这类安装日志会被当成会话归档）。需要旧行为的自定义 Agent，在 `custom_agents` 里加 `"raw_fallback": true`。
+- **扫描目录剪枝**：递归扫描时跳过 `node_modules`、`.git`、`.venv`、`__pycache__` 等目录，`agents` 里也可以直接填单个文件。
+- **Aider**：历史记录存在各项目目录的 `.aider.chat.history.md`，没有统一位置，所以默认不扫描。`--discover` 检测到已安装 Aider 时会提示在 `agents.aider` 里填项目所在的父目录（例如 `["~/Projects"]`）。
 
 ---
 
@@ -84,5 +87,4 @@
 
 ## 尚未完成
 
-- 通用解析器解析不出消息时的兜底笔记；Aider 的扫描目录
 - 脱敏只覆盖常见凭据格式，密码、内网地址等没有固定格式的内容不会被识别

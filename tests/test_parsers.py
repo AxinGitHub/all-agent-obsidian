@@ -215,6 +215,36 @@ class TestOtherParsers(TmpCase):
         self.assertEqual(texts(m.parse_aider(path, CFG)), [("user", "怎么改"), ("assistant", "这样改")])
 
 
+class TestGeneric(TmpCase):
+    def test_unrecognized_skipped_unless_raw_fallback(self):
+        path = self.tmp / "install.log"
+        path.write_text("[INSTALL] checking updates\n", encoding="utf-8")
+        self.assertIsNone(m.parse_generic_jsonl(path, CFG))
+        p = m.parse_generic_jsonl(path, CFG, raw_fallback=True)
+        self.assertEqual([x["role"] for x in p["messages"]], ["log"])
+
+    def test_messages(self):
+        path = write_jsonl(self.tmp / "s.jsonl", [{"role": "user", "content": "问题"},
+                                                 {"role": "assistant", "content": "回答"}])
+        self.assertEqual(texts(m.parse_generic_jsonl(path, CFG)), [("user", "问题"), ("assistant", "回答")])
+
+    def test_custom_agent_raw_fallback_option(self):
+        path = self.tmp / "x.log"
+        path.write_text("plain text\n", encoding="utf-8")
+        cfg = {"custom_agents": [{"name": "a", "format": "generic_jsonl"},
+                                 {"name": "b", "format": "generic_jsonl", "raw_fallback": True}]}
+        active = m.build_active_parsers(cfg)
+        self.assertIsNone(active["a"][0](path, CFG))
+        self.assertIsNotNone(active["b"][0](path, CFG))
+
+    def test_scan_prunes_dependency_dirs(self):
+        for d in ("proj", "proj/node_modules/pkg", "proj/.git"):
+            (self.tmp / d).mkdir(parents=True, exist_ok=True)
+            (self.tmp / d / ".aider.chat.history.md").write_text("x", encoding="utf-8")
+        found = sorted(f.relative_to(self.tmp).as_posix() for f in m.iter_source_files(self.tmp))
+        self.assertEqual(found, ["proj/.aider.chat.history.md"])
+
+
 class TestSyncOne(TmpCase):
     def make_src(self) -> Path:
         sid = str(uuid.uuid4())

@@ -1030,7 +1030,8 @@ def parse_aider(path: Path, cfg: dict) -> dict | None:
     }
 
 
-def parse_generic_jsonl(path: Path, cfg: dict, agent_name: str = "Custom Agent", agent_key: str = "custom") -> dict | None:
+def parse_generic_jsonl(path: Path, cfg: dict, agent_name: str = "Custom Agent", agent_key: str = "custom",
+                        raw_fallback: bool = False) -> dict | None:
     """通用启发式 JSONL/JSON 解析器：自动识别 role/content/message/text/timestamp。"""
     text = read_text(path)
     if not text.strip():
@@ -1053,6 +1054,11 @@ def parse_generic_jsonl(path: Path, cfg: dict, agent_name: str = "Custom Agent",
                 "tools": [],
             })
     if not msgs:
+        # 认不出任何消息时默认不归档（例如 ~/.gemini/logs/install.log 这类安装日志）。
+        # custom_agents 里设 "raw_fallback": true，才把原文整段存成一条 log
+        if not raw_fallback:
+            debug(f"未识别出消息，跳过 {path}")
+            return None
         msgs = [{"role": "log", "time": None, "text": clip(text, cfg["max_chars_per_message"] or 4000), "thinking": "", "tools": []}]
     return {
         "agent": agent_name,
@@ -1540,6 +1546,9 @@ def cmd_discover() -> int:
             print(f"  ✓ {agent:12} -> {', '.join(hits)}")
         else:
             print(f"  · {agent:12} (未检测到)")
+    if which("aider"):
+        print("  ✓ aider        -> 已安装。历史记录在各项目目录的 .aider.chat.history.md，"
+              "请在 config.json 的 agents.aider 里填项目所在的父目录（例如 [\"~/Projects\"]）")
     print(f"\n共检测到 {len(found)} 个 Agent，可将路径填入 {CFG_PATH}")
     return 0
 
@@ -1682,10 +1691,22 @@ def build_active_parsers(cfg: dict) -> dict[str, tuple]:
             )
         else:
             active[name] = (
-                lambda p, c, d=display, k=name: parse_generic_jsonl(p, c, agent_name=d, agent_key=k),
+                lambda p, c, d=display, k=name, rf=bool(item.get("raw_fallback")): parse_generic_jsonl(
+                    p, c, agent_name=d, agent_key=k, raw_fallback=rf),
                 (".jsonl", ".json", ".log", ".txt"),
             )
     return active
+
+
+SCAN_SKIP_DIRS = {"node_modules", ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", ".Trash"}
+
+
+def iter_source_files(root: Path):
+    """递归列出 root 下的文件，跳过依赖和版本库目录。Aider 这类按项目存放的记录需要扫描项目父目录，不剪枝会很慢。"""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SCAN_SKIP_DIRS]
+        for fn in filenames:
+            yield Path(dirpath) / fn
 
 
 def acquire_sync_lock():
@@ -1873,7 +1894,7 @@ def run_sync(args) -> int:
             rp = Path(os.path.expanduser(root))
             if not rp.exists():
                 continue
-            for f in rp.rglob("*"):
+            for f in (iter_source_files(rp) if rp.is_dir() else [rp]):
                 if not f.is_file() or not any(str(f).endswith(s) for s in suffixes):
                     continue
                 try:

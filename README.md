@@ -49,6 +49,14 @@ python3 all_agent_obsidian.py --dry-run -v
 python3 -m unittest discover -s tests -v
 ```
 
+## 接入 Aider 和自定义 Agent
+
+- **Aider** 把历史记录写在每个项目目录下的 `.aider.chat.history.md`，默认不扫描。在 `config.json` 的 `agents` 里填项目所在的父目录即可，扫描时会自动跳过 `node_modules`、`.git`、`.venv` 等目录：
+  ```json
+  "aider": ["~/Projects", "~/Documents/code"]
+  ```
+- **自定义 Agent** 用 `custom_agents`，`format` 选 `generic_jsonl` 或 `generic_markdown`。`generic_jsonl` 认不出任何消息的文件会被跳过；如果确实想把这类文件原文存档，加 `"raw_fallback": true`。
+
 ## Windows 使用说明
 
 1. 复制 `config.example.json` 为 `config.json`，把 `vault` 改成你的 Windows Obsidian 路径（例如 `C:/Users/你的用户名/Documents/Obsidian`）。
